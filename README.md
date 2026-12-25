@@ -61,7 +61,7 @@ python tools/build_and_flash.py --fw73 --apk --no-flash
 1. Power the ESP32 and join the Portal to WiFi network **`PSPortalJailbreak`** (open, no internet).
 2. On the Portal, open **Settings → System → Software Update → View details**.
    If the Portal is in initial setup / requires internet just to open the details page, connect it to an internet WiFi to open the page, then switch back to `PSPortalJailbreak` and reload the page so the exploit page and its hashed JS are fetched from the ESP32 (watch the ESP32 serial log for `GET www.playstation.com/...system-software/` and `root_adb.js`).
-3. Tap **Jailbreak** once. The page may stay or freeze on "Jailbreaking" — the WebView freeze is cosmetic. After ~45 s the root child runs `rc.sh`, installs and opens the **Vulcan launcher**, and ADB starts on TCP/5555.
+3. Tap **Jailbreak** once. The page may stay or freeze on "Jailbreaking" — with the Vulcan auto-start the `rc.sh` brings Vulcan to the foreground while the Qmaster WebView is backgrounded, so "Done" is normally never painted. After ~35 s `rc.sh` installs and opens the **Vulcan launcher**, and ADB starts on TCP/5555. The `rc.sh` waits up to 15 s for the `package` service and retries `pm install` up to 3× before falling back to `cmd package install -S`.
 4. Check the ESP32 serial log for `raw.verdict SHELL_OK`, `GET 192.168.4.1/launcher.apk`, and the `/rb` exfil (`FORBID=1`, `DLRC=0`, `Success`, `PMRC=0`, `AMRC=0`). Status page: `http://192.168.4.1/`.
 5. Connect from a host on the same AP to the **Portal's IP** (shown on the page `{{CLIENT}}` and in the ESP32 DHCP log; the PC itself consumes one address, so it is often `.4`):
    ```bash
@@ -87,6 +87,7 @@ python tools/build_and_flash.py --fw73 --apk --no-flash
 
 - Root, ADB, and `ro.vendor.disable.forbid_installapk=1` are **RAM-only** and revert on reboot. Installed APKs (Vulcan, Chiaki, etc.) and the Vulcan HOME role persist in `/data`.
 - Retrying the exploit multiple times in the same boot degrades the GPU/driver state (`T1_INJECT_FAIL`); reboot the Portal before trying again.
+- Cold-boot reliability in validation: 2/3 success (~67%). The failure mode is the native stage not landing (`raw.root.markers s2=1`, no `/launcher.apk`, no ADB) — reboot the Portal and retry. The `rc.sh` wait/retry only helps once the root child runs.
 - The default 5.1.0 chain (`www/`) does not root 6.0.0/7.3.0; use `--fw73 --apk` for those.
 
 ## Configuration

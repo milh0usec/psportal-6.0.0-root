@@ -40,6 +40,16 @@ Earlier 7.3.0 proof (Dec 24 ~05:23): `adb connect 192.168.137.218:5555` →
    **b64=30580**. `myroot_v267_final.c` matches (`volatile u8*`, pad `0x0b`);
    `python 7_3_0_WIP/patch_dex.py --check` -> sync OK.
 5. **Default 5.1.0 `--apk` chain did not root 6.0.0**; use `--fw73 --apk`.
+6. **Robustness (build 04:45:34):** rc.sh waits up to 15 s for the `package`
+   service and retries `pm install` up to 3× (2 s apart) before the `cmd
+   package install -S` fallback; rc.sh writing is chunked to stay under the
+   0x700-char `runShellCmd` limit. Post-exploit JS is slim (`sleep 12` + 5 greps
+   + port prop; ~60 GPU `runShellCmd` diagnostics removed; rc.sh `/rb` is the
+   primary telemetry). “Done” is no longer painted because Vulcan is launched
+   while the WebView is still sleeping — success = Vulcan foreground + ADB 5555
+   + `/rb` `Success PMRC=0 AMRC=0`. Cold-boot validation: **2/3 PASS**; failure
+   was native landing (`raw.root.markers s2=1`, no `/launcher.apk`, no ADB) —
+   reboot the Portal and retry.
 
 ## The two fixes that broke the deadlock (Dec 24 ~04:40–05:25)
 

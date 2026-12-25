@@ -41,6 +41,42 @@ dumpsys role -> android.app.role.HOME holders=dev.vulcanlauncher (persistiu apó
 /data/local/tmp/l.apk -> u:object_r:shell_data_file:s0
 ```
 
+## Robustez (build 04:45:34) e cold boots
+
+Mudanças aplicadas em `tools/build_and_flash.py` (staging `--fw73 --apk`):
+
+- `rc.sh` espera o `package` service por até 15 s
+  (`until cmd package list packages ... || [ $i -ge 15 ]`) e tenta
+  `pm install -r -g` até **3 vezes** (2 s entre tentativas) antes do fallback
+  `cmd package install -S`. O write do `rc.sh` no JS foi **chunked** (partes
+  < 0x700 chars do `runShellCmd`, com `>>` nas partes seguintes), então o
+  script pode crescer sem ser truncado. Validado com `bash -n` no rc.sh gerado.
+- Pós-exploit enxuto: removidos os ~60 `runShellCmd` de diagnóstico
+  (`root.tools/propchk/rcout/rcfail/usbadb`, greps de marcadores, etc.). Agora:
+  `sleep 12` + 5 greps (`rb.log` S2/FK/SID, `rc_out.txt` uid=0, `pm.out`
+  Success) + `getprop service.adb.tcp.port`. O `/rb` enviado pelo próprio
+  `rc.sh` é a telemetria principal.
+- **“Done” não aparece mais por design:** o `rc.sh` executa `am start` do Vulcan
+  enquanto o JS ainda está no `sleep 12`; o WebView do Qmaster vai para segundo
+  plano e não pinta o “Done”. O frame “Jailbreaking” fica até o Vulcan assumir
+  a tela. Critério de sucesso = Vulcan em primeiro plano + ADB 5555 + `/rb` com
+  `PMRC=0`/`AMRC=0`.
+
+Cold boots (Portal reiniciado antes de cada um; `.cache/serial_monitor9.log`,
+cópia em `serial_monitor9_coldboots.log`):
+
+| Boot | Resultado | Evidência |
+|---|---|---|
+| #1 | **PASS** | `raw.root.markers s2=0 fk=0 sid=0 uid0=0 success=0 port=0`; `GET /launcher.apk`; `/rb` `FORBID=1 DLRC=0 SIZE=883875 Success PMRC=0 ... AMRC=0`; `SHELL_OK` em ~35 s; Vulcan foreground (PID 4108); ADB 5555; screenshot `coldboot1_screen.png` |
+| #2 | **FAIL (etapa nativa)** | JS ok (`SHELL_OK`, DEX 49460 enviado), mas `raw.root.markers s2=1 fk=1 sid=1 uid0=2 success=2 port=1`; sem `GET /launcher.apk`, sem `/rb`, ADB 5555 fechado. O `rc.sh` nem rodou — é a intermitência conhecida do landing do stage2 (heap spray/GPU); reiniciar e repetir. |
+| #3 | **PASS** | `raw.root.markers s2=0 fk=0 sid=0 uid0=0 success=0 port=0`; `GET /launcher.apk`; `/rb` `Success PMRC=0 ... AMRC=0`; `SHELL_OK` em ~36 s; Vulcan foreground (PID 4037); ADB 5555; screenshot `coldboot3_screen.png` |
+
+**Taxa observada: 2/3 cold boots (~67%)** de sucesso ponta a ponta. As falhas
+são na etapa nativa (`s2=1`, sem root), não no `rc.sh`/instalação; sempre
+reiniciar o Portal antes de tentar de novo. Nos dois passes o `package` service
+já estava pronto e o `pm install` acertou na 1ª tentativa (a espera/retry não
+precisou atuar, mas fica como margem).
+
 ## Causas encontradas e correções
 
 ### 1. SELinux: escrever 1 byte (`strb`), não 4 bytes (`str`)
@@ -133,7 +169,8 @@ Se um dia recompilar com clang, conferir que o store no s2 continua sendo
   DOWN/UP no `dmesg` e não há ANR/`Input dispatching timed out` no logcat;
   investigar com reprodução específica.
 - Estado da GPU degrada após várias tentativas no mesmo boot
-  (`T1_INJECT_FAIL`): reiniciar o Portal entre tentativas.
+  (`T1_INJECT_FAIL`): reiniciar o Portal entre tentativas. Landing do stage2
+  falhou em 1 de 3 cold boots (`s2=1`, sem root) — retry após reboot.
 - `pm.out`/`rc_out.txt` ficam em `/data/user/0/com.playstation.qlite.qmaster/`
   (diretório privado uid 10059; `run-as` recusa, sem `su`). O conteúdo é
   capturado pelo POST `/rb` do próprio `rc.sh` (visível no serial do ESP32).

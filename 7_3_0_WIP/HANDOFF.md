@@ -60,6 +60,16 @@
   exfil `/rb` com `FORBID=1 DLRC=0 SIZE=883875 Success PMRC=0 ... AMRC=0`,
   Vulcan em primeiro plano e ADB 5555 sem intervenção manual. Detalhes em
   `VALIDATION_6_0_0.md`.
+- **Robustez (build 04:45:34):** rc.sh espera o `package` service (até 15 s) e
+  tenta `pm install` até 3× (2 s entre tentativas) antes do fallback `cmd
+  package install -S`; o write do rc.sh é chunked (<0x700 por `runShellCmd`).
+  O pós-exploit do JS foi enxuto: `sleep 12` + 5 greps + getprop do port
+  (removidos ~60 `runShellCmd` de diagnóstico; `/rb` do rc.sh é a telemetria
+  principal). Com o Vulcan abrindo via `am start`, o WebView do Qmaster vai
+  para segundo plano e “Done” não é pintado — o frame “Jailbreaking” até o
+  Vulcan assumir é esperado; sucesso = Vulcan foreground + ADB 5555 + `/rb`.
+  Cold boots: **2/3 PASS**; o fail (#2) foi landing nativo (`s2=1`, sem root,
+  sem `/launcher.apk`/ADB) — reiniciar o Portal e repetir.
 
 ---
 
