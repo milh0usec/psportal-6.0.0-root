@@ -1,29 +1,58 @@
 #!/usr/bin/env python3
 r"""
-pspp_server.py — Windows port of the psportal-root ESP32 appliance.
+pspp_server.py — PS Portal jailbreak server for a computer (port of the ESP32
+appliance; tested on macOS).
 
 One process provides the whole fake network for the Portal:
-  UDP :53   DNS — every A query -> gateway IP (like dns_server.c)
-  UDP :123  SNTP — replies with real current time (better than the ESP32's
-            fixed epoch; the Portal's network screens stall without an answer)
-  TCP :80   HTTP dispatcher (http_server.c port)
-  TCP :443  HTTPS dispatcher, certs/server.pem chain + leaf key
+
+  UDP :53   DNS — every A query -> gateway IP (--all), or only the faked hosts
+  UDP :123  SNTP — replies with real current time (the Portal's network
+            screens stall without an answer)
+  TCP :80   HTTP dispatcher
+  TCP :443  HTTPS dispatcher, certs/server.pem chain + certs/leaf_key.pem
             (eMudhra intermediate -> emSign ECC Root CA - G3, trusted by Portal)
 
-Dispatch mirrors http_server.c:
+Dispatch:
   dwc.dl.playstation.net              -> JWT on /info.json, else 403
   telemetry-web.api.playstation.com   -> 200 {"status":"OK"}
-  ca.account.sony.com                 -> 400 invalid_grant
+  ca.account.sony.com                 -> the exploit page on the sign-in start
+                                        (--signin page, the default), else 400
+                                        invalid_grant (--signin refuse, the
+                                        project's original answer)
   connectivitycheck.* / generate_204  -> 204
-  <gateway ip>                        -> plaintext status page
-  www.playstation.com                 -> exploit page + assets (serve_www/)
+  <gateway ip>                        -> plaintext status page, /launcher.apk
+  www.playstation.com                 -> exploit page + assets (serve_www/ under
+                                        --root, else next to this script)
   anything else                       -> 204
 
-Usage:
-  python pspp_server.py --root .. [--gw 192.168.137.1] [--dns-bind 192.168.137.2]
+Why --signin page: the Portal's sign-in is a WebView that loads
+ca.account.sony.com/api/authz/v3/oauth/authorize. A Portal whose Settings only
+offer "Update System Software" after sign-in can never reach the update page,
+so the sign-in WebView gets the exploit page itself.
+
+Differences from qLiteOut's copy of this file:
+  * --signin page|refuse: what the sign-in start gets (see above).
+  * --launcher-apk: serves the launcher on /launcher.apk (the ESP32 build
+    keeps it in a flash partition; rc.sh on the Portal downloads it over
+    HTTP from the gateway).
+  * --http-port/--https-port/--dns-port/--ntp-port, so the server can be
+    tested without admin rights on unprivileged ports.
+  * runtime files (access.log, exfil_*.bin, ...) go to run/ instead of the
+    script directory.
+  * Sockets are bound before the service loops start, so a port that is
+    already in use stops the server with a clear message instead of leaving
+    DNS silently dead. TCP SO_REUSEADDR is set before binding (the original
+    set it after, so a quick restart failed with "address already in use").
+
+Usage (sudo for the ports below 1024; --root defaults to the repository root):
+  sudo python3 -I pspp_server.py --gw <this computer's address on the Portal's
+        network> --all [--launcher-apk <path to vulcan-launcher.apk>]
 """
 
-import argparse, http.server, os, socket, socketserver, ssl, struct, sys, threading, time
+import argparse, http.server, os, shutil, socket, socketserver, ssl, struct, sys, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUN_DIR = os.path.join(HERE, "run")   # access.log, exfil_*.bin, cmd_output.txt
 
 PROBE_HOSTS = {
     "connectivitycheck.gstatic.com",
@@ -40,13 +69,18 @@ INTERCEPT_HOSTS = {
 CHEAP_PATHS = {"/_beacon", "/_hb", "/_report", "/favicon.ico"}
 ASSET_SUFFIXES = (".js", ".css", ".json", ".wasm", ".png", ".webp", ".svg", ".txt")
 TELEMETRY_OK = b'{"status":"OK"}'
-CMD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cmd_queue.txt")
+CMD_FILE = os.path.join(RUN_DIR, "cmd_queue.txt")
 SSO_REFUSED = (b'{"error":"invalid_grant","error_description":"Invalid refresh '
                b'token","error_code":4159,"error_uri":"https://auth.api.'
                b'sonyentertainmentnetwork.com/openapi/docs"}')
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+class ReuseTCPServer(socketserver.ThreadingTCPServer):
+    # Class attributes, so they apply when the constructor binds the socket.
+    allow_reuse_address = True
+    daemon_threads = True
 
 # ---------------------------------------------------------------- DNS :53 --
 def dns_qname_qtype(pkt):
@@ -135,15 +169,10 @@ def os_resolve(pkt, name):
     return bytes(resp)
 
 
-def run_dns(bind_ip, gw_ip, upstream, redirect_all):
+def run_dns(s, gw_ip, upstream, redirect_all):
     gw = socket.inet_aton(gw_ip)
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind((bind_ip, 53))
-    up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    up.settimeout(4)
     mode = "ALL" if redirect_all else "selective"
-    log(f"DNS  {bind_ip}:53  mode={mode} ->{gw_ip}  upstream={upstream}")
+    log(f"DNS  {s.getsockname()[0]}:{s.getsockname()[1]}  mode={mode} ->{gw_ip}")
     while True:
         try:
             pkt, peer = s.recvfrom(512)
@@ -171,11 +200,9 @@ def run_dns(bind_ip, gw_ip, upstream, redirect_all):
 # ---------------------------------------------------------------- NTP :123 -
 NTP_EPOCH_1900 = 2208988800  # seconds 1900->1970
 
-def run_ntp(bind_ip):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind((bind_ip, 123))
-    log(f"NTP  {bind_ip}:123  real-time SNTP")
+def run_ntp(s):
+    a = s.getsockname()
+    log(f"NTP  {a[0]}:{a[1]}  real-time SNTP")
     while True:
         try:
             req, peer = s.recvfrom(512)
@@ -198,7 +225,7 @@ def run_ntp(bind_ip):
         log(f"NTP  reply -> {peer[0]}")
 
 # ------------------------------------------------------------- HTTP/HTTPS --
-def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
+def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None, launcher_apk=None, signin="page"):
     page_files = {
         "/":                      ("index.html", "text/html; charset=utf-8"),
         "/v8prim.js":             ("v8prim.js", "application/javascript; charset=utf-8"),
@@ -209,6 +236,7 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60            # drop idle keep-alive connections
 
         def _host(self):
             h = self.headers.get("Host", "").lower().rstrip(".")
@@ -242,10 +270,22 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
                     break
                 n -= len(chunk)
 
+        def _serve_page(self, path, fn):
+            fpath = os.path.join(www_dir, fn[0])
+            if not os.path.exists(fpath):
+                self._send(404)
+                return
+            data = open(fpath, "rb").read()
+            if fn[0] == "index.html":
+                data = data.replace(b"{{CLIENT}}",
+                                    self.client_address[0].encode())
+            log(f"    -> page {fn[0]} ({len(data)}B)")
+            self._send(200, data, fn[1])
+
         def _dispatch(self):
             host, path = self._host(), self._path()
             log(f"HTTP {self.client_address[0]} {self.command} {host}{path}")
-            with open(os.path.join(os.path.dirname(__file__), "access.log"), "a", encoding="utf-8") as _al:
+            with open(os.path.join(RUN_DIR, "access.log"), "a", encoding="utf-8") as _al:
                 _al.write(f"{time.strftime('%H:%M:%S')} {self.client_address[0]} {self.command} {host}{self.path}\n")
 
             if path == "/cmd":
@@ -269,7 +309,7 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
                     body = self.rfile.read(n) if n else b""
                     log(f"    CMD<- {body[:3000]!r}")
                     try:
-                        open(os.path.join(os.path.dirname(__file__), "cmd_output.txt"), "ab").write(body + b"\n---\n")
+                        open(os.path.join(RUN_DIR, "cmd_output.txt"), "ab").write(body + b"\n---\n")
                     except Exception:
                         pass
                     self._send(200)
@@ -280,10 +320,29 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
                 body = self.rfile.read(n) if n else b""
                 log(f"    EXFIL {path} {len(body)}B: {body[:3000]!r}")
                 try:
-                    open(os.path.join(os.path.dirname(__file__), "exfil_" + path.strip("/").replace("/", "_") + ".bin"), "ab").write(body)
+                    open(os.path.join(RUN_DIR, "exfil_" + path.strip("/").replace("/", "_") + ".bin"), "ab").write(body)
                 except Exception:
                     pass
                 self._send(200)
+                return
+
+            if path == "/launcher.apk" and launcher_apk:
+                # The root shell rc.sh on the Portal fetches the launcher over
+                # plain HTTP from the gateway (ESP32: flash partition).
+                if os.path.isfile(launcher_apk):
+                    size = os.path.getsize(launcher_apk)
+                    log(f"    -> launcher.apk ({size} bytes)")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        with open(launcher_apk, "rb") as lf:
+                            shutil.copyfileobj(lf, self.wfile)
+                else:
+                    log(f"    -> launcher.apk not found: {launcher_apk}")
+                    self._send(404)
                 return
 
             if host == "dwc.dl.playstation.net":
@@ -319,6 +378,13 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
                 return
 
             if host == "ca.account.sony.com":
+                # In "page" mode the sign-in WebView (and the scripts the
+                # exploit page pulls in) is answered with the exploit page.
+                fn = page_files.get(path)
+                if signin == "page" and self.command in ("GET", "HEAD") and (
+                        path.startswith("/api/authz/v3/oauth/authorize") or fn):
+                    self._serve_page(path, fn or page_files["/"])
+                    return
                 self._drain()
                 self._send(400, SSO_REFUSED, "application/json")
                 return
@@ -328,7 +394,7 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
                 return
 
             if host == gw_ip:
-                body = (f"PS Portal jailbreak (Windows)\n"
+                body = (f"PS Portal jailbreak server\n"
                         f"Serving www.playstation.com exploit assets\n"
                         f"ADB: connect <portal-ip>:5555 after Jailbreak\n").encode()
                 self._send(200, body, "text/plain; charset=utf-8")
@@ -348,16 +414,7 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
                         self._send(404)
                         return
                     fn = page_files["/"]
-                fpath = os.path.join(www_dir, fn[0])
-                if not os.path.exists(fpath):
-                    self._send(404)
-                    return
-                data = open(fpath, "rb").read()
-                if fn[0] == "index.html":
-                    data = data.replace(b"{{CLIENT}}",
-                                        self.client_address[0].encode())
-                log(f"    -> page {fn[0]} ({len(data)}B)")
-                self._send(200, data, fn[1])
+                self._serve_page(path, fn)
                 return
 
             if path.startswith("/generate_204") or path.startswith("/gen_204"):
@@ -374,65 +431,108 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
     return H
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", default=os.path.dirname(HERE))
     ap.add_argument("--gw", default="192.168.137.1", help="IP DNS answers point to (hotspot gateway)")
     ap.add_argument("--dns-bind", default="0.0.0.0")
     ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--dns-port", type=int, default=53)
+    ap.add_argument("--ntp-port", type=int, default=123)
+    ap.add_argument("--http-port", type=int, default=80)
+    ap.add_argument("--https-port", type=int, default=443)
     ap.add_argument("--no-dns", action="store_true")
     ap.add_argument("--no-ntp", action="store_true")
     ap.add_argument("--upstream", default="75.75.75.75")
     ap.add_argument("--all", action="store_true",
                     help="answer every A query with --gw (isolated mode)")
     ap.add_argument("--pup", default=None, help="PUP file to serve for firmware downloads")
+    ap.add_argument("--launcher-apk", default=None,
+                    help="APK served on http://<gw>/launcher.apk")
+    ap.add_argument("--signin", choices=("page", "refuse"), default="page",
+                    help="what the Portal's sign-in WebView gets: the exploit "
+                         "page (default) or the project's original error JSON")
     args = ap.parse_args()
+
+    os.makedirs(RUN_DIR, exist_ok=True)
 
     www_dir = os.path.join(args.root, "serve_www")
     if not os.path.isdir(www_dir):
-        # This repo keeps the assets directly in 7_3_0_WIP/ (no serve_www/).
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        if os.path.isfile(os.path.join(script_dir, "index.html")):
-            www_dir = script_dir
+        # The original repo keeps the assets directly in 7_3_0_WIP/.
+        if os.path.isfile(os.path.join(HERE, "index.html")):
+            www_dir = HERE
 
     def _find(rel):
         p = os.path.join(args.root, rel)
         if os.path.isfile(p):
             return p
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        return os.path.join(repo_root, rel)
+        return os.path.join(os.path.dirname(HERE), rel)
 
     jwt_path = _find(os.path.join("payloads", "info.json.jwt"))
     cert_path = _find(os.path.join("certs", "server.pem"))
     key_path = _find(os.path.join("certs", "leaf_key.pem"))
+    for p, what in ((jwt_path, "update manifest"), (cert_path, "certificate"),
+                    (key_path, "certificate key")):
+        if not os.path.isfile(p):
+            sys.exit(f"missing {what}: {p}")
+    if not all(os.path.isfile(os.path.join(www_dir, f)) for f in
+               ("index.html", "v8prim.js", "root_adb.js", "root_adb_payload.js", "root_ui.js")):
+        sys.exit(f"exploit page files missing in {www_dir}")
+    if args.launcher_apk and not os.path.isfile(args.launcher_apk):
+        log(f"WARNING: launcher APK not found: {args.launcher_apk} (/launcher.apk will 404)")
 
     jwt_bytes = open(jwt_path, "rb").read()
     log(f"www={www_dir}  jwt={len(jwt_bytes)}B  cert={cert_path}")
 
+    # Bind everything up front so a taken port stops the server with a clear
+    # error instead of leaving one service silently dead.
     if not args.no_dns:
         for bip in args.dns_bind.split(","):
+            bip = bip.strip()
+            ds = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            # A host hotspot (Windows ICS, macOS Internet Sharing) runs its
+            # own DNS service on the gateway address. Two sockets can share
+            # a port only when both opt in, and the one bound last (this
+            # one) then receives the queries.
+            ds.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                ds.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+            try:
+                ds.bind((bip, args.dns_port))
+            except OSError as e:
+                sys.exit(f"cannot listen for DNS on {bip} UDP {args.dns_port}: {e}")
             threading.Thread(target=run_dns,
-                             args=(bip.strip(), args.gw, args.upstream, args.all),
+                             args=(ds, args.gw, args.upstream, args.all),
                              daemon=True).start()
     if not args.no_ntp:
-        threading.Thread(target=run_ntp, args=(args.bind,), daemon=True).start()
+        ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            ns.bind((args.bind, args.ntp_port))
+        except OSError as e:
+            sys.exit(f"cannot listen for NTP on {args.bind} UDP {args.ntp_port}: {e}")
+        threading.Thread(target=run_ntp, args=(ns,), daemon=True).start()
 
     if args.pup:
         log(f"PUP={args.pup} ({os.path.getsize(args.pup)} bytes)")
-    handler = make_handler(www_dir, jwt_bytes, args.gw, pup_file=args.pup)
+    handler = make_handler(www_dir, jwt_bytes, args.gw, pup_file=args.pup,
+                           launcher_apk=args.launcher_apk, signin=args.signin)
+    log(f"sign-in page: {'exploit page (unlock the Portal to see it)' if args.signin == 'page' else 'refused, as in the original project'}")
 
-    httpd = socketserver.ThreadingTCPServer((args.bind, 80), handler)
-    httpd.allow_reuse_address = True
-    httpd.daemon_threads = True
-    log(f"HTTP {args.bind}:80")
+    try:
+        httpd = ReuseTCPServer((args.bind, args.http_port), handler)
+        log(f"HTTP {args.bind}:{args.http_port}")
 
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(cert_path, key_path)
-    raw = socketserver.ThreadingTCPServer((args.bind, 443), handler)
-    raw.allow_reuse_address = True
-    raw.daemon_threads = True
-    raw.socket = ctx.wrap_socket(raw.socket, server_side=True)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert_path, key_path)
+        raw = ReuseTCPServer((args.bind, args.https_port), handler)
+        raw.socket = ctx.wrap_socket(raw.socket, server_side=True)
+    except OSError as e:
+        sys.exit(f"cannot listen on TCP {args.http_port}/{args.https_port}: {e}")
     threading.Thread(target=raw.serve_forever, daemon=True).start()
-    log(f"HTTPS {args.bind}:443 (trusted chain -> emSign ECC Root CA - G3)")
+    log(f"HTTPS {args.bind}:{args.https_port} (trusted chain -> emSign ECC Root CA - G3)")
+    log("READY — on the Portal: unlock it (the sign-in page shows the Jailbreak button), or Settings > System > System Software > Update System Software > View details")
 
     httpd.serve_forever()
 
