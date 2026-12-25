@@ -245,7 +245,7 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
         def _dispatch(self):
             host, path = self._host(), self._path()
             log(f"HTTP {self.client_address[0]} {self.command} {host}{path}")
-            with open(os.path.join(os.path.dirname(__file__), "access.log"), "a") as _al:
+            with open(os.path.join(os.path.dirname(__file__), "access.log"), "a", encoding="utf-8") as _al:
                 _al.write(f"{time.strftime('%H:%M:%S')} {self.client_address[0]} {self.command} {host}{self.path}\n")
 
             if path == "/cmd":
@@ -253,11 +253,11 @@ def make_handler(www_dir, jwt_bytes, gw_ip, pup_file=None):
                     cmd = ""
                     try:
                         if os.path.exists(CMD_FILE):
-                            with open(CMD_FILE, "r") as f:
+                            with open(CMD_FILE, "r", encoding="utf-8", errors="replace") as f:
                                 lines = f.readlines()
                             if lines:
                                 cmd = lines[0].strip()
-                                with open(CMD_FILE, "w") as f:
+                                with open(CMD_FILE, "w", encoding="utf-8") as f:
                                     f.writelines(lines[1:])
                     except Exception:
                         pass
@@ -388,9 +388,22 @@ def main():
     args = ap.parse_args()
 
     www_dir = os.path.join(args.root, "serve_www")
-    jwt_path = os.path.join(args.root, "payloads", "info.json.jwt")
-    cert_path = os.path.join(args.root, "certs", "server.pem")
-    key_path = os.path.join(args.root, "certs", "leaf_key.pem")
+    if not os.path.isdir(www_dir):
+        # This repo keeps the assets directly in 7_3_0_WIP/ (no serve_www/).
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        if os.path.isfile(os.path.join(script_dir, "index.html")):
+            www_dir = script_dir
+
+    def _find(rel):
+        p = os.path.join(args.root, rel)
+        if os.path.isfile(p):
+            return p
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(repo_root, rel)
+
+    jwt_path = _find(os.path.join("payloads", "info.json.jwt"))
+    cert_path = _find(os.path.join("certs", "server.pem"))
+    key_path = _find(os.path.join("certs", "leaf_key.pem"))
 
     jwt_bytes = open(jwt_path, "rb").read()
     log(f"www={www_dir}  jwt={len(jwt_bytes)}B  cert={cert_path}")

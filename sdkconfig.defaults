@@ -1,8 +1,8 @@
-# PS Portal jailbreak device — base SDK configuration (ESP32-C3, 4 MB flash).
-# Target itself is set with `idf.py set-target esp32c3` (build_and_flash.py
+# PS Portal jailbreak device — base SDK configuration (ESP32-WROOM-32, 4 MB flash).
+# Target itself is set with `idf.py set-target esp32` (build_and_flash.py
 # does this automatically on first build).
 
-# --- Flash: 4 MB DIO boards (ESP32-C3 supermini/mini class) ---------------
+# --- Flash: 4 MB DIO boards (ESP32-WROOM-32 standard) ----------------------
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 
@@ -11,13 +11,14 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
 # --- CPU -------------------------------------------------------------------
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+# ESP32-WROOM-32 supports 240 MHz, accelerating TLS ECDSA P-256/P-384 handshakes.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
 # --- HTTP server buffers ----------------------------------------------------
 # Telemetry POSTs attach the WebView cookie jar, which exceeds the 1024 B
 # default and triggers HTTP 431. 8 KiB gives ample headroom.
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=8192
-CONFIG_HTTPD_MAX_URI_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=4096
 
 # --- Socket table ------------------------------------------------------------
 # Each httpd instance reserves max_open_sockets + 3 lwIP sockets (1 listen +

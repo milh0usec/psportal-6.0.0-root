@@ -86,15 +86,10 @@ void wifi_ap_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    /* Cap transmit power LOW instead of trusting the board default:
-     * SuperMini/Mini-class C3 boards distort their RF above roughly
-     * 10 dBm (antenna mismatch / 3.3 V rail droop) — RX decodes cleanly,
-     * but beacons and probe responses come out garbled, so the AP is
-     * invisible to every scanner even though the log says "AP up" (hit
-     * repeatedly on these builds; same finding on esp32-ldn-civ7). The
-     * proven value is 34 x 0.25 dBm = 8.5 dBm; do NOT raise it to 84.
-     * Must be called after esp_wifi_start(); the driver snaps to its
-     * internal table, so read the applied value back and log it. */
+    /* Apply configured TX power cap after esp_wifi_start(). On ESP32-WROOM-32
+     * 60 (15.0 dBm) balances range and USB power rail headroom; on ESP32-C3
+     * SuperMini boards keep it at 34 (8.5 dBm) to avoid RF distortion.
+     * The driver snaps to its internal table, so read back what was applied. */
     esp_err_t perr = esp_wifi_set_max_tx_power((int8_t)CONFIG_PSPP_TX_POWER_QDBM);
     int8_t applied = 0;
     if (perr == ESP_OK && esp_wifi_get_max_tx_power(&applied) == ESP_OK) {

@@ -27,6 +27,7 @@ import datetime
 import hashlib
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,8 +82,31 @@ subjectAltName = @alt_names
 """
 
 
+def find_openssl() -> str:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    if sys.platform == "win32":
+        for cand in (
+            Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
+            Path(r"C:\Program Files\Git\mingw64\bin\openssl.exe"),
+            Path(r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe"),
+        ):
+            if cand.is_file():
+                return str(cand)
+    sys.exit("openssl CLI not found in PATH (install OpenSSL or Git for Windows).")
+
+
+OPENSSL = find_openssl()
+
+
 def run(cmd: list[str], stdin: str | None = None) -> str:
-    proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+    if cmd and cmd[0] == "openssl":
+        cmd = [OPENSSL, *cmd[1:]]
+    # Force UTF-8 instead of the Windows locale code page (cp1252) so OpenSSL
+    # output round-trips identically on every host.
+    proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         sys.exit(f"command failed: {' '.join(cmd)}\n{proc.stderr}")
     return proc.stdout
@@ -97,7 +121,7 @@ def load_chain_pem(chain_path: Path | None) -> str:
             sys.exit(f"chain PEM not found: {chain_path}")
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         print("fetching intermediate chain from mitmproxy v12.3.1 ...")
-        src = urllib.request.urlopen(MITMPROXY_CERTS_URL, timeout=30).read().decode()
+        src = urllib.request.urlopen(MITMPROXY_CERTS_URL, timeout=30).read().decode("utf-8")
         m = re.search(r"EMUDHRA_CHAIN_PEM[^\"']*[\"']{3}(.*?)[\"']{3}", src, re.S)
         if not m:
             sys.exit("could not locate EMUDHRA_CHAIN_PEM in mitmproxy/certs.py")
@@ -105,8 +129,8 @@ def load_chain_pem(chain_path: Path | None) -> str:
         got = hashlib.sha256(pem.encode()).hexdigest()
         if got != EMUDHRA_CHAIN_SHA256:
             sys.exit(f"chain sha256 mismatch!\n  want {EMUDHRA_CHAIN_SHA256}\n  got  {got}")
-        path.write_text(pem)
-    data = path.read_text()
+        path.write_text(pem, encoding="utf-8")
+    data = path.read_text(encoding="utf-8")
     got = hashlib.sha256(data.encode()).hexdigest()
     if got != EMUDHRA_CHAIN_SHA256:
         sys.exit(f"{path}: sha256 mismatch (got {got})")
@@ -127,7 +151,8 @@ def split_pem(data: str) -> tuple[str, list[str]]:
 
 
 def subject_of(pem: str) -> str:
-    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False,
+                                     encoding="utf-8") as f:
         f.write(pem)
         path = f.name
     try:
@@ -164,10 +189,11 @@ def main() -> None:
         ca_path = td / "intermediate.pem"
         ca_key_path = td / "intermediate_key.pem"
 
-        ca_path.write_text(intermediate)
-        ca_key_path.write_text(inter_key)
+        ca_path.write_text(intermediate, encoding="utf-8")
+        ca_key_path.write_text(inter_key, encoding="utf-8")
         ext_path.write_text(EXT_FILE.format(
-            san_lines="\n".join(f"DNS.{i + 1} = {h}" for i, h in enumerate(SANS))))
+            san_lines="\n".join(f"DNS.{i + 1} = {h}" for i, h in enumerate(SANS))),
+            encoding="utf-8")
 
         run(["openssl", "genpkey", "-algorithm", "EC",
              "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key_path)])
@@ -187,27 +213,27 @@ def main() -> None:
         fmt = "%Y%m%d%H%M%SZ"
 
         sign_base = [
-            "openssl", "x509", "-req", "-sha256",
+            OPENSSL, "x509", "-req", "-sha256",
             "-in", str(csr_path), "-CA", str(ca_path), "-CAkey", str(ca_key_path),
             "-set_serial", serial, "-extfile", str(ext_path),
             "-out", str(leaf_path),
         ]
         probe = subprocess.run(
             sign_base + ["-not_before", nb.strftime(fmt), "-not_after", na.strftime(fmt)],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         if probe.returncode != 0:
             run(sign_base + ["-days", str(args.days)])
 
-        leaf = leaf_path.read_text()
-        leaf_key = key_path.read_text()
+        leaf = leaf_path.read_text(encoding="utf-8")
+        leaf_key = key_path.read_text(encoding="utf-8")
 
-    (OUT_DIR / "leaf_cert.pem").write_text(leaf)
-    (OUT_DIR / "leaf_key.pem").write_text(leaf_key)
+    (OUT_DIR / "leaf_cert.pem").write_text(leaf, encoding="utf-8")
+    (OUT_DIR / "leaf_key.pem").write_text(leaf_key, encoding="utf-8")
     (OUT_DIR / "server.pem").write_text(
-        "\n".join([leaf, intermediate, cross_root]) + "\n")
+        "\n".join([leaf, intermediate, cross_root]) + "\n", encoding="utf-8")
     (OUT_DIR / "chain.pem").write_text(
-        "\n".join([intermediate, cross_root]) + "\n")
+        "\n".join([intermediate, cross_root]) + "\n", encoding="utf-8")
 
     print(f"leaf:    {OUT_DIR / 'leaf_cert.pem'}")
     print(f"key:     {OUT_DIR / 'leaf_key.pem'}")

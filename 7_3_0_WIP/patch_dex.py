@@ -1,7 +1,20 @@
-import struct, gzip, base64, re
+"""Rebuild dexGzipB64 in root_adb_payload.js from root_adb.dex + myroot_s1/s2.bin.
 
-DEX = r'C:\Users\Owner\psportal-root\root_adb.dex'
-OUT = r'C:\Users\Owner\psportal-root\root_adb_patched.dex'
+    python patch_dex.py          # write root_adb_patched.dex + update payload JS
+    python patch_dex.py --check  # verify payload == sources, write nothing
+
+myroot_v267_final.c is the source of truth for stage2: after editing it,
+recompile myroot.elf + myroot_s1.bin + myroot_s2.bin (see HANDOFF.md), then
+run this script so the payload and binaries stay in sync. Never hand-edit
+dexGzipB64: the next run here would overwrite it.
+"""
+import os, struct, gzip, base64, re, sys
+
+CHECK = '--check' in sys.argv[1:]
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEX = os.path.join(HERE, 'root_adb.dex')
+OUT = os.path.join(HERE, 'root_adb_patched.dex')
 # blob offset X maps to dex offset X - 0xAF8  (found empirically)
 M = 0xAF8
 
@@ -64,8 +77,8 @@ else:
         d[dx(0x5400):dx(0x5400)+len(stub)] = stub
         print(f'injected stub {len(stub)}B at blob 0x5400')
     else:
-        s1 = open(r'C:\Users\Owner\psportal-root\myroot\myroot_s1.bin','rb').read()
-        s2 = open(r'C:\Users\Owner\psportal-root\myroot\myroot_s2.bin','rb').read()
+        s1 = open(os.path.join(HERE, 'myroot_s1.bin'), 'rb').read()
+        s2 = open(os.path.join(HERE, 'myroot_s2.bin'), 'rb').read()
         d[dx(0x543c):dx(0x543c)+len(s1)] = s1
         # s2 may cross chunk boundaries -> write per mapped byte
         for i in range(len(s2)):
@@ -80,13 +93,39 @@ for off, val in patches:
 import hashlib, zlib
 d[0x0C:0x20] = hashlib.sha1(bytes(d[0x20:])).digest()
 d[0x08:0x0C] = struct.pack('<I', zlib.adler32(bytes(d[0x0C:])) & 0xffffffff)
-open(OUT,'wb').write(d)
-
-# rebuild payload: gzip -9 + b64 -> dexGzipB64 in serve_www/root_adb_payload.js
+# rebuild payload: gzip -9 + b64 -> dexGzipB64 in root_adb_payload.js
 gz = gzip.compress(bytes(d), compresslevel=9, mtime=0)
 b64 = base64.b64encode(gz).decode()
-pj = open(r'C:\Users\Owner\psportal-root\serve_www\root_adb_payload.js').read()
-pj2 = re.sub(r'dexGzipB64:\s*"[^"]*"', 'dexGzipB64: "%s"' % b64, pj)
-assert pj2 != pj
-open(r'C:\Users\Owner\psportal-root\serve_www\root_adb_payload.js','w').write(pj2)
+payload_path = os.path.join(HERE, 'root_adb_payload.js')
+with open(payload_path, encoding='utf-8', newline='') as f:
+    pj = f.read()
+pm = re.search(r'dexGzipB64:\s*"([^"]*)"', pj)
+if not pm:
+    raise SystemExit('dexGzipB64 not found in root_adb_payload.js')
+
+if CHECK:
+    # Verify the checked-in payload DEX is exactly what the checked-in
+    # binaries produce; write nothing. Catches hand-edits to dexGzipB64 (or
+    # an s2 binary not rebuilt from myroot_v267_final.c) before a later
+    # `python patch_dex.py` silently reverts them.
+    try:
+        cur = gzip.decompress(base64.b64decode(pm.group(1)))
+    except Exception as e:
+        raise SystemExit(f'OUT OF SYNC: dexGzipB64 in root_adb_payload.js does not decode ({e})')
+    if cur == bytes(d):
+        print(f'sync OK: root_adb_payload.js matches root_adb.dex + myroot_s1/s2.bin (dex {len(d)}B)')
+        sys.exit(0)
+    ndiff = sum(a != b for a, b in zip(cur, bytes(d))) + abs(len(cur) - len(d))
+    raise SystemExit(
+        f'OUT OF SYNC: root_adb_payload.js differs from root_adb.dex + '
+        f'myroot_s1/s2.bin ({ndiff} byte(s); dex {len(cur)}B vs {len(d)}B).\n'
+        'Run "python 7_3_0_WIP/patch_dex.py" to regenerate the payload; if '
+        'myroot_v267_final.c changed, rebuild myroot_s1/s2.bin first.')
+
+open(OUT,'wb').write(d)
+pj2, n = re.subn(r'dexGzipB64:\s*"[^"]*"', 'dexGzipB64: "%s"' % b64, pj)
+if n != 1:
+    raise SystemExit('dexGzipB64 not found in root_adb_payload.js')
+with open(payload_path, 'w', encoding='utf-8', newline='') as f:
+    f.write(pj2)
 print('payload updated, gz+b64 len', len(b64))

@@ -1,4 +1,4 @@
-# PS Portal jailbreak device — 4 MB flash layout (ESP32-C3-mini baseline).
+# PS Portal jailbreak device — 4 MB flash layout (ESP32-WROOM-32 / ESP32-C3).
 #
 # The launcher partition is flashed separately by tools/build_and_flash.py
 # (esptool write_flash 0x300000). It may be left blank (--no-apk default):

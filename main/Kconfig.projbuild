@@ -35,21 +35,16 @@ menu "PS Portal Jailbreak device"
 
     config PSPP_TX_POWER_QDBM
         int "WiFi transmit power (in 0.25 dBm units)"
-        default 34
+        default 60
         range 8 84
         help
             Maximum transmit power for the access point, in the driver's
-            native 0.25 dBm units: 34 = 8.5 dBm (default), 84 = 21 dBm.
-            Counter-intuitively these boards must NOT be pushed to full
-            power: SuperMini/Mini-class ESP32-C3 boards distort their RF
-            above roughly 10 dBm (antenna mismatch / 3.3 V rail droop), so
-            beacons and probe responses come out garbled and the AP is
-            invisible to every scanner even though the firmware logs
-            "AP up" — while the same board receives perfectly fine.
-            8.5 dBm is the value proven to make the AP reliably visible
-            (verified on esp32-ldn-civ7 and on this device). Raise it
-            only in small steps if you need more range and your board has
-            a clean power rail and antenna. The driver snaps to its
-            internal table; the boot log prints what was applied.
+            native 0.25 dBm units: 60 = 15.0 dBm (default for ESP32-WROOM-32),
+            80 = 20.0 dBm.
+            15 dBm gives solid range on ESP32-WROOM-32 while avoiding USB
+            brownouts on weaker cables/ports. If building for an ESP32-C3
+            SuperMini/Mini board, lower this to 34 (8.5 dBm) to avoid RF
+            distortion. The driver snaps to its internal table; the boot log
+            prints what was applied.
 
 endmenu

@@ -27,7 +27,12 @@
             throw new Error("root_adb.js not loaded");
           }
           var res = window.PSP_ROOT_ADB.run();
-          if (res && res.err) throw new Error(res.err);
+          /* run() has early bare `return;` paths (bad offsets, no prims,
+           * missing payload...). Undefined is a failure, not success:
+           * only an explicit shellOk result may show "Done". */
+          if (!res || res.err || !res.shellOk) {
+            throw new Error((res && (res.err || res.details)) || "run failed");
+          }
           ok = true;
         } catch (e) {
           ok = false;

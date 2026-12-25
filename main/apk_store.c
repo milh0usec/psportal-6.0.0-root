@@ -36,26 +36,33 @@ static bool looks_like_zip(const uint8_t *p, size_t len)
 }
 
 /* Exact archive length from the end-of-central-directory record, or 0 when
- * no valid EOCD exists in the tail of the buffer. */
+ * no valid EOCD exists. Because esptool pads the remainder of the 1 MiB
+ * partition with 0xFF, the EOCD may sit far earlier than `len - 65557`, so
+ * scan backwards across the partition and verify both the Central Directory
+ * offset/size alignment and its "PK\x01\x02" header. */
 static size_t zip_total_size(const uint8_t *p, size_t len)
 {
-    size_t scan_max = (len < EOCD_SCAN_MAX) ? len : EOCD_SCAN_MAX;
-    /* Search the last `scan_max` bytes for "PK\x05\x06". */
-    for (size_t i = len - scan_max; i + EOCD_MIN_LEN <= len; i++) {
-        if (p[i] != 'P' || p[i + 1] != 'K' || p[i + 2] != 0x05 || p[i + 3] != 0x06) {
-            continue;
+    if (len < EOCD_MIN_LEN) {
+        return 0;
+    }
+    for (size_t i = len - EOCD_MIN_LEN; ; i--) {
+        if (p[i] == 'P' && p[i + 1] == 'K' && p[i + 2] == 0x05 && p[i + 3] == 0x06) {
+            uint32_t cd_size = (uint32_t)p[i + 12] | ((uint32_t)p[i + 13] << 8) |
+                               ((uint32_t)p[i + 14] << 16) | ((uint32_t)p[i + 15] << 24);
+            uint32_t cd_off = (uint32_t)p[i + 16] | ((uint32_t)p[i + 17] << 8) |
+                              ((uint32_t)p[i + 18] << 16) | ((uint32_t)p[i + 19] << 24);
+            uint32_t comment = (uint32_t)p[i + 20] | ((uint32_t)p[i + 21] << 8);
+            uint64_t total = (uint64_t)i + EOCD_MIN_LEN + comment;
+            if ((uint64_t)cd_off + cd_size == i && total <= len &&
+                cd_off + 4 <= len &&
+                p[cd_off] == 'P' && p[cd_off + 1] == 'K' &&
+                p[cd_off + 2] == 0x01 && p[cd_off + 3] == 0x02) {
+                return (size_t)total;
+            }
         }
-        uint32_t cd_size = (uint32_t)p[i + 12] | ((uint32_t)p[i + 13] << 8) |
-                           ((uint32_t)p[i + 14] << 16) | ((uint32_t)p[i + 15] << 24);
-        uint32_t cd_off = (uint32_t)p[i + 16] | ((uint32_t)p[i + 17] << 8) |
-                          ((uint32_t)p[i + 18] << 16) | ((uint32_t)p[i + 19] << 24);
-        uint32_t comment = (uint32_t)p[i + 20] | ((uint32_t)p[i + 21] << 8);
-        uint64_t total = (uint64_t)cd_off + cd_size + comment;
-        if (total > len) {
-            /* Corrupt or a ZIP64 locator fooling us; keep scanning. */
-            continue;
+        if (i == 0) {
+            break;
         }
-        return (size_t)total;
     }
     return 0;
 }

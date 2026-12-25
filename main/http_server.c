@@ -240,13 +240,14 @@ static void handle_status_page(httpd_req_t *req)
 {
     char buf[256];
     int n = snprintf(buf, sizeof(buf),
-                     "PS Portal jailbreak device (ESP32-C3)\n"
+                     "PS Portal jailbreak device (%s)\n"
                      "AP: %s\n"
                      "Firmware built: %s %s\n"
                      "Launcher APK: %s\n",
+                     CONFIG_IDF_TARGET,
                      CONFIG_PSPP_AP_SSID, __DATE__, __TIME__,
                      apk_store_present() ? "http://" PSPP_GW_IP PSPP_APK_PATH
-                                         : "not flashed (rebuild with --apk)");
+                                         : "not flashed (rebuild with --apk or --fw73 --apk)");
     if (n < 0 || (size_t)n >= sizeof(buf)) {
         n = sizeof(buf) - 1;
     }
@@ -255,13 +256,85 @@ static void handle_status_page(httpd_req_t *req)
     httpd_resp_send(req, buf, n);
 }
 
+/* Log the stage tag/message a page reports via /_report?t=...&m=... so a
+ * hang on the Portal can be located from the serial log (last stage wins).
+ * Messages are capped by the page at 400 chars; the raw query is fine here. */
+static void log_report_query(httpd_req_t *req)
+{
+    const char *q = strchr(req->uri, '?');
+    ESP_LOGI(TAG, "report %s", q ? q + 1 : "(no query)");
+}
+
+/* /rb and /ua: diagnostic exfil sink used by the 7.3.0 chain (the Portal
+ * posts rb.log / rc_out.txt here with wget). Drain the body so keep-alive
+ * stays synced, log the size and a sanitized preview, then answer 200.
+ * Nothing is stored: the serial log is the diagnostic channel. */
+static esp_err_t handle_exfil(httpd_req_t *req, const char *path)
+{
+    char len_buf[24] = {0};
+    size_t remaining = 0;
+    if (httpd_req_get_hdr_value_str(req, "Content-Length", len_buf,
+                                    sizeof(len_buf)) == ESP_OK) {
+        remaining = (size_t)atol(len_buf);
+    }
+    /* Keep up to 1 KiB of sanitized text (pm install output can be a multi-line
+     * Java error) and log it in 320-char lines so nothing is truncated by the
+     * serial logger. Allocated per request: both httpd and https tasks call
+     * this handler. */
+    enum { EXFIL_PREVIEW_MAX = 1024, EXFIL_LINE = 320 };
+    char *preview = malloc(EXFIL_PREVIEW_MAX + 1);
+    size_t kept = 0, total = 0;
+    char scratch[256];
+    while (remaining > 0) {
+        size_t chunk = remaining < sizeof(scratch) ? remaining : sizeof(scratch);
+        int n = httpd_req_recv(req, scratch, (int)chunk);
+        if (n <= 0) {
+            break;
+        }
+        total += (size_t)n;
+        remaining -= (size_t)n;
+        if (preview && kept < EXFIL_PREVIEW_MAX) {
+            size_t room = EXFIL_PREVIEW_MAX - kept;
+            size_t take = (size_t)n < room ? (size_t)n : room;
+            for (size_t i = 0; i < take; i++) {
+                unsigned char c = (unsigned char)scratch[i];
+                preview[kept++] = (c >= 32 && c < 127) ? (char)c : '.';
+            }
+        }
+    }
+    if (preview) {
+        preview[kept] = '\0';
+        if (kept == 0) {
+            ESP_LOGI(TAG, "exfil %s %uB: (empty)", path, (unsigned)total);
+        }
+        for (size_t off = 0; off < kept; off += EXFIL_LINE) {
+            char line[EXFIL_LINE + 1];
+            size_t n = kept - off < EXFIL_LINE ? kept - off : EXFIL_LINE;
+            memcpy(line, preview + off, n);
+            line[n] = '\0';
+            ESP_LOGI(TAG, "exfil %s%s%uB: %s", path, off ? "+" : "",
+                     (unsigned)total, line);
+        }
+        free(preview);
+    } else {
+        ESP_LOGW(TAG, "exfil %s %uB: (preview alloc failed)", path,
+                 (unsigned)total);
+    }
+    return send_empty(req, "200 OK");
+}
+
 /* www.playstation.com: the exploit page and its assets. */
 static esp_err_t handle_page_host(httpd_req_t *req, const char *path)
 {
     bool head = (req->method == HTTP_HEAD);
 
     if (in_set(CHEAP_PATHS, sizeof(CHEAP_PATHS) / sizeof(CHEAP_PATHS[0]), path)) {
-        ESP_LOGD(TAG, "report -> %s%s", PSPP_HOST_PAGE, path);
+        drain_request_body(req);
+        if (strcmp(path, "/_report") == 0) {
+            log_report_query(req);
+        } else {
+            ESP_LOGD(TAG, "report -> %s%s", PSPP_HOST_PAGE, path);
+        }
         return send_204(req);
     }
 
@@ -308,8 +381,8 @@ static esp_err_t handle_page_host(httpd_req_t *req, const char *path)
     char ip[16] = "?";
     client_ip(req, ip, sizeof(ip));
 
-    /* Render {{CLIENT}} -> client IP. */
-    static char rendered[2304];
+    /* Render {{CLIENT}} -> client IP. Allocate per-request so HTTP (:80) and
+     * HTTPS (:443) tasks never race on a shared buffer on dual-core ESP32. */
     static const char token[] = "{{CLIENT}}";
     const size_t tk = sizeof(token) - 1;
     const uint8_t *hit = find_bytes(index->data, index->len, token, tk);
@@ -317,21 +390,25 @@ static esp_err_t handle_page_host(httpd_req_t *req, const char *path)
         size_t pre = (size_t)(hit - index->data);
         size_t ip_len = strlen(ip);
         size_t post = index->len - pre - tk;
-        if (pre + ip_len + post + 1 <= sizeof(rendered)) {
+        size_t total = pre + ip_len + post;
+        char *rendered = malloc(total + 1);
+        if (rendered) {
             memcpy(rendered, index->data, pre);
             memcpy(rendered + pre, ip, ip_len);
             memcpy(rendered + pre + ip_len, hit + tk, post);
+            rendered[total] = '\0';
             ESP_LOGI(TAG, "static page -> %s %s%s (client %s)",
                      req->method == HTTP_HEAD ? "HEAD" : "GET",
                      PSPP_HOST_PAGE, path, ip);
             httpd_resp_set_type(req, "text/html; charset=utf-8");
             httpd_resp_set_hdr(req, "Cache-Control", "no-store, max-age=0");
-            if (head) {
-                return httpd_resp_send(req, NULL, 0);
-            }
-            return httpd_resp_send(req, rendered, pre + ip_len + post);
+            esp_err_t res = head
+                ? httpd_resp_send(req, NULL, 0)
+                : httpd_resp_send(req, rendered, total);
+            free(rendered);
+            return res;
         }
-        ESP_LOGW(TAG, "render buffer too small; serving template raw");
+        ESP_LOGW(TAG, "render buffer alloc failed; serving template raw");
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -350,22 +427,18 @@ static esp_err_t dispatch(httpd_req_t *req)
     httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host));
     normalize_host(host);
 
-    /* Strip query string and fragment before matching static paths. */
+    /* Strip query string and fragment before checking path buffer size so
+     * long OAuth/WebView query strings never trigger 414 URI Too Long. */
     char path[512];
-    size_t plen = strlen(req->uri);
+    size_t plen = strcspn(req->uri, "?#");
     if (plen >= sizeof(path)) {
         httpd_resp_set_status(req, "414 URI Too Long");
         return httpd_resp_send(req, NULL, 0);
     }
-    memcpy(path, req->uri, plen + 1);
-    for (size_t i = 0; i < plen; i++) {
-        if (path[i] == '?' || path[i] == '#') {
-            path[i] = '\0';
-            break;
-        }
-    }
+    memcpy(path, req->uri, plen);
+    path[plen] = '\0';
 
-    ESP_LOGD(TAG, "%s %s%s via=%s", method_name(req->method), host, path,
+    ESP_LOGI(TAG, "%s %s%s via=%s", method_name(req->method), host, path,
              req->user_ctx ? "tls" : "tcp");
 
     if (strcmp(host, PSPP_HOST_UPDATE) == 0) {
@@ -387,6 +460,11 @@ static esp_err_t dispatch(httpd_req_t *req)
 
     if (strcmp(path, PSPP_APK_PATH) == 0) {
         return handle_launcher_apk(req);
+    }
+
+    /* Diagnostic exfil from the 7.3.0 chain (wget --post-file to /rb). */
+    if (strcmp(path, "/rb") == 0 || strcmp(path, "/ua") == 0) {
+        return handle_exfil(req, path);
     }
 
     if (strcmp(host, PSPP_GW_IP) == 0) {

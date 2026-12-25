@@ -1,6 +1,65 @@
 # PS Portal 7.3.0 Root Exploit — Handoff Guide
 
-**Status:** ROOT ACHIEVED (uid=0, SELinux off, fork+exec works). ADB TCP bring-up in progress.
+**Status:** ROOT + ADB + LAUNCHER AUTOMÁTICO validados em **PS Portal 6.0.0**
+(2026-12-25, `--fw73 --apk`); ver `VALIDATION_6_0_0.md` e logs em
+`build/validation/`.
+
+> **Sync rule (this repo):** `myroot_v267_final.c` is the current stage2 source
+> (its child command ends with `sh rc.sh`, written by `root_adb.js`). After
+> editing it, rebuild `myroot.elf` / `myroot_s1.bin` / `myroot_s2.bin`, then run
+> `python patch_dex.py` to regenerate `dexGzipB64` in `root_adb_payload.js`.
+> Never hand-edit `dexGzipB64`: the next `patch_dex.py` run overwrites it.
+> `python patch_dex.py --check` verifies payload == `root_adb.dex` + s1/s2
+> without writing, and `tools/build_and_flash.py --fw73` runs that check before
+> staging, aborting on drift.
+>
+> **Sem clang/LLVM neste PC (2026-12-25):** `myroot_s2.bin` e `myroot.elf` foram
+> patchados in-place: `0x460` do s2 (ELF `0x6460`) `str wzr` (`0xb901611f`) ->
+> `strb wzr` (`0x3905811f`); `pad[6]` em `0x68c` teve o 1º byte `0x01` -> `0x0b`
+> para manter **b64=30580**. `myroot_v267_final.c` foi atualizado para casar
+> (`volatile u8*`, `pad[6]={0x0b,0x01,0x01,0x01,0x01,0x01}`) e
+> `patch_dex.py --check` passa. Se recompilar com clang, conferir que o store
+> continua `strb` e que o b64 segue 30580.
+
+## Validação 6.0.0 e correções críticas (2026-12-25)
+
+- **SELinux — escrever 1 byte (`strb`), não 4 (`str`).** `struct selinux_state`
+  é `__randomize_layout`; o endereço físico `0x42cbd8b8` é o byte de enforcing
+  neste kernel (verificado: `getenforce` -> `Permissive`). O write antigo
+  `*(u32*)0x42cbd8b8 = 0` também zerava `checkreqprot`/`initialized`: o `dmesg`
+  acusava `SELinux: security_sid_to_context_core: called before initial
+  load_policy on unknown SID`, arquivos novos ficavam sem rótulo e o
+  PackageManager falhava em `Failed to restorecon` / `Failed rename`
+  (`INSTALL_FAILED_INSUFFICIENT_STORAGE: Failed rename`). O correto é
+  `*(volatile u8*)0x42cbd8b8 = 0` (`strb wzr`), mantendo a policy inicializada.
+  Não foi necessário `+1`; validar sempre com `getenforce` + `ls -Z`.
+- **`Can't find service: package/activity` + `PMRC=20` não é queda do
+  `system_server`.** O `rc.sh` herda `u:r:usbd:s0` do stage2 e o
+  `servicemanager` nega `service_manager find` para `package_service`/
+  `activity_service` a esse domínio (checagem userspace mesmo com kernel
+  Permissive): `avc: denied { find } ... name=package scontext=u:r:usbd:s0
+  tcontext=u:object_r:package_service:s0 tclass=service_manager permissive=0`.
+  O `adb shell` roda em `u:r:shell:s0` (permitido). **Fix:** o `rc.sh` gerado
+  por `tools/build_and_flash.py` começa com
+  `echo -n u:r:shell:s0 > /proc/self/attr/current` antes de `pm`/`am`; no fim
+  volta para `adbd` (setprop `service.adb.tcp.port 5555`) e `usbd`
+  (`setprop ctl.restart adbd`).
+- **APK do launcher em `/data/local/tmp/l.apk`.** `pm install` recusa caminho
+  no diretório privado do qmaster (`Unable to open file ... Consider using a
+  file under /data/local/tmp/`). O `rc.sh` baixa para `/data/local/tmp/l.apk`
+  com `chmod 644`; `DLRC` captura o exit real do `curl` (`R=$?` antes do
+  `chmod`).
+- **Cadeia que funciona na 6.0.0 é a 7.3.0 (`--fw73 --apk`).** A `--apk`
+  (5.1.0, DEX 59692) não rootou a 6.0.0 no teste (sem `/launcher.apk`, sem ADB).
+- **HOME role:** `cmd package set-home-activity` retornou `Success` mas não
+  mudou o resolver; o que funciona é
+  `cmd role add-role-holder android.app.role.HOME dev.vulcanlauncher` (persiste
+  após reboot). No hardware, **Share** dispara o HOME intent (volta ao Vulcan);
+  **PS/Home** é tratado pelo stack Sony/qmaster.
+- Teste automático validado (build 04:21:12): `SHELL_OK`, `GET /launcher.apk`,
+  exfil `/rb` com `FORBID=1 DLRC=0 SIZE=883875 Success PMRC=0 ... AMRC=0`,
+  Vulcan em primeiro plano e ADB 5555 sem intervenção manual. Detalhes em
+  `VALIDATION_6_0_0.md`.
 
 ---
 
@@ -12,7 +71,7 @@
 | `myroot_v200_template.c` | FROZEN known-working base template. **DO NOT MODIFY.** Compare against this if things break. |
 | `myroot.ld` | Linker script. Stage1 at 0x543c, stage2 at 0x6000. **DO NOT MODIFY.** |
 | `root_adb.dex` | Original unpatched DEX. Build scripts inject s1/s2 into this. **DO NOT MODIFY.** |
-| `patch_dex.py` | Build script. Injects s1+s2 into DEX, gzips, base64-encodes, writes payload JS. |
+| `patch_dex.py` | Build script. Injects s1+s2 into DEX, gzips, base64-encodes, writes payload JS (`--check` verifies sync, writes nothing). |
 | `HANDOFF.md` | This file. |
 
 ## Files in the Live Project (C:\Users\Owner\psportal-root\)
@@ -259,7 +318,7 @@ See access log for `?s=id&r=...`, `?s=setcon1&r=...`, etc.
 | Symbol | Physical Address | Notes |
 |--------|-----------------|-------|
 | init_task | 0x42b61280 | KASLR-defeated (known from prior dump) |
-| selinux_enforcing | 0x42cbd8b8 | Write 0 to disable |
+| selinux_enforcing | 0x42cbd8b8 | Write **u8** 0 (`strb`) only — **not u32** (u32 also clears `initialized` → `Failed rename`). Layout is `__randomize_layout`; see Validação 6.0.0 above |
 | DELTA (PA to VA) | 0xffffff7fc0000000 | VA = PA + DELTA |
 | g_r (GPU remap fn) | g_b + 0x7cc4 | Runtime address in DEX blob |
 | PTE template | g_b + 0x98b8 | Modify before first rp() call |

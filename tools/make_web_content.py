@@ -17,6 +17,8 @@ Run after tools/make_certs.py (certs/ must exist).
 from __future__ import annotations
 
 import argparse
+import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -88,7 +90,14 @@ def main() -> None:
     entries: list[str] = []
     total = 0
 
-    for rel, served, mime in WEB_FILES:
+    # Read every asset first (with the build-time ADB key injected) so the
+    # index page can be rewritten with content-hash cache-busters. The
+    # Portal WebView caches JS aggressively; a fixed "?v=" that survives a
+    # firmware rebuild can mix an old root_adb.js with a new payload (or
+    # vice versa) and hang/fail the chain. A hash of the actual bytes makes
+    # the URL change exactly when the file changes.
+    datas: dict[str, bytes] = {}
+    for rel, served, _mime in WEB_FILES:
         data = resolve(rel).read_bytes()
         if ADB_KEY_PLACEHOLDER in data:
             key_path = Path(args.adbkey)
@@ -100,9 +109,27 @@ def main() -> None:
                 )
             # Strip any trailing user@hostname comment so the embedded image
             # carries only the key material (plus a neutral label).
-            key_parts = key_path.read_text().strip().split()
+            key_parts = key_path.read_text(encoding="utf-8").strip().split()
             key_str = f"{key_parts[0]} adb@host" if key_parts else ""
             data = data.replace(ADB_KEY_PLACEHOLDER, key_str.encode("ascii"))
+        datas[served] = data
+
+    hashes = {served: hashlib.sha256(data).hexdigest()[:12]
+              for served, data in datas.items()}
+
+    def _bust(m: re.Match[bytes]) -> bytes:
+        path = m.group(2).decode("ascii", "ignore")
+        h = hashes.get(path)
+        if h is None:
+            return m.group(0)
+        return m.group(1) + m.group(2) + b"?v=" + h.encode("ascii") + m.group(1)
+
+    if "/" in datas:
+        datas["/"] = re.sub(rb'(["\'])(/[^"\']*?)(?:\?[^"\']*)?\1', _bust,
+                            datas["/"])
+
+    for rel, served, mime in WEB_FILES:
+        data = datas[served]
         total += len(data)
         sym = "web_" + served.strip("/").replace(".", "_").replace("/", "_")
         if served == "/":
@@ -170,8 +197,8 @@ const size_t tls_key_pem_len = sizeof(tls_key_pem);
 """
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    (OUT_DIR / "web_content.h").write_text(header)
-    (OUT_DIR / "web_content.c").write_text(source)
+    (OUT_DIR / "web_content.h").write_text(header, encoding="utf-8")
+    (OUT_DIR / "web_content.c").write_text(source, encoding="utf-8")
 
     print(f"wrote {OUT_DIR / 'web_content.c'} ({total} bytes embedded)")
     for rel, served, _ in WEB_FILES:
