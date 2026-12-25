@@ -1,5 +1,9 @@
 # PS Portal 6.0.0 — On-device validation (2026-12-25)
 
+> Built on **qLiteOut** by **Sy1ens** (https://codeberg.org/Sy1ens/qLiteOut) and
+> on **Redmoneydash**'s temporary root proof-of-concept for PS Portal firmware
+> 7.3.0 (the `7_3_0_WIP/` chain base).
+
 **Result:** the `--fw73 --apk` chain was validated on **PS Portal FW 6.0.0**
 (`com.playstation.qlite.qmaster versionName=6.0.0-rel.444+6a9cea6f5`):
 temporary root (uid 0), SELinux Permissive with initialized policy, ADB on

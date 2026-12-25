@@ -113,3 +113,11 @@ Run `idf.py menuconfig` → *PS Portal Jailbreak device*:
 ## Validation
 
 The 6.0.0 on-device validation (automatic root + ADB + Vulcan install/open, logs and root causes) is documented in [`7_3_0_WIP/VALIDATION_6_0_0.md`](7_3_0_WIP/VALIDATION_6_0_0.md). Raw logs collected during the session were stored locally under `build/validation/` (gitignored).
+
+## Credits
+
+This repository is a derivative of the original work below; the original git history is preserved.
+
+- **qLiteOut** by **Sy1ens** (https://codeberg.org/Sy1ens/qLiteOut) — original standalone ESP32 firmware, 5.1.0 chain, and the `7_3_0_WIP/` base from which this repository is derived.
+- **Redmoneydash** — temporary root proof-of-concept on PS Portal firmware 7.3.0, which forms the basis of the `7_3_0_WIP/` chain.
+- The PS Portal 6.0.0 validation and fixes documented here (SELinux u8/`strb`, `rc.sh` in `u:r:shell:s0`, `/data/local/tmp/l.apk`, package-service wait/retry, slim post-exploit diagnostics, cold-boot tests, Vulcan/Chiaki checks) build on that original work.
