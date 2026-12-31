@@ -30,6 +30,10 @@ python tools/build_and_flash.py --fw73 --apk --port <PORT>
 # Portal on FW 7.3.0 / 6.0.0 without bundling the launcher (ADB only)
 python tools/build_and_flash.py --fw73 --port <PORT>
 
+# Add root ADB (uid=0 on TCP 5555) by patching ro.debuggable=1 in RAM
+python tools/build_and_flash.py --fw73 --adb-root --port <PORT>
+python tools/build_and_flash.py --fw73 --apk --adb-root --port <PORT>
+
 # Portal on FW 5.1.0: default www/ chain
 python tools/build_and_flash.py --port <PORT>
 python tools/build_and_flash.py --apk --port <PORT>   # + Vulcan (0x300000)
@@ -41,7 +45,7 @@ python tools/build_and_flash.py --fw73 --apk --no-flash
 `build_and_flash.py` performs:
 1. `tools/make_certs.py` — fetches the mitmproxy v12.3.1 intermediate chain into `.cache/` (SHA-256 verified, never committed; pass `--chain <path>` for offline builds) and mints a fresh 365-day P-256 leaf (backdated 2 days) into `certs/`.
 2. `tools/make_web_content.py` — embeds `www/` (or the staged `--apk`/`--fw73` variant), `payloads/info.json.jwt`, and `certs/` into `main/generated/web_content.{c,h}`, injecting your local `~/.android/adbkey.pub` at build time and content-hash cache-busters into `index.html`.
-   The `--fw73` staging copies `7_3_0_WIP/` and patches `root_adb.js` to write `rc.sh` (flip `ro.vendor.disable.forbid_installapk`, download/install/start Vulcan, re-arm ADB) and to run it in the `u:r:shell:s0` SELinux context before calling `pm`/`am`.
+   The `--fw73` staging copies `7_3_0_WIP/` and patches `root_adb.js` to write `rc.sh` (flip `ro.vendor.disable.forbid_installapk`, download/install/start Vulcan, re-arm ADB) and to run it in the `u:r:shell:s0` SELinux context before calling `pm`/`am`. With `--adb-root` it also injects a runtime `ro.debuggable=1` build_prop patch before the adbd re-arm and sets `service.adb.root=1`, so the respawned adbd runs as uid 0. This is RAM-only and does not change the default staging when the flag is omitted.
    Always build through `build_and_flash.py` (not bare `idf.py build`) so the embedded assets are regenerated for the variant you intend to flash.
 3. `idf.py build` and `idf.py flash` (plus `esptool write_flash 0x300000` when `--apk` is passed).
 
