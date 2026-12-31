@@ -6,6 +6,7 @@
     python tools/build_and_flash.py --apk --port COM3 # also bundle Vulcan APK
     python tools/build_and_flash.py --fw73 --port COM3 # Portal FW 7.3.0 chain
     python tools/build_and_flash.py --fw73 --apk --port COM3 # FW 7.3.0 + APK
+    python tools/build_and_flash.py --fw73 --adb-root --port COM3 # FW 7.3.0 + root ADB
     python tools/build_and_flash.py --target esp32c3 # alternate target
 
 Pipeline:
@@ -18,6 +19,8 @@ Pipeline:
      (--fw73)   stage build/www_fw73/ from 7_3_0_WIP (Portal FW 7.3.0),
                 with the local ADB key and ESP32 exfil endpoint substituted;
                 without --apk the launcher install is skipped
+     (--adb-root) with --fw73: patch ro.debuggable=1 in RAM and start adbd
+                as root (uid 0) on TCP 5555 (RAM-only; default unchanged)
   3. tools/make_web_content.py  -> main/generated/web_content.{c,h}
   4. Configure & build firmware (target: esp32 by default)
   5. Flash firmware             (unless --no-flash)
@@ -60,6 +63,16 @@ VULCAN_SUMS_URL = f"{VULCAN_BASE}/SHA256SUMS"
 VULCAN_SHA256 = ("34367f055229ee9255186e8de9e588a142f1c1900834c71e0b0f41932d96184e")
 
 APK_PARTITION_OFFSET = 0x300000
+
+# rcLines snippet injected by --fw73 --adb-root: patch ro.debuggable=1 in the
+# build_prop property area before adbd is restarted. The value byte sits 92
+# bytes before the name field; the O > 100 and current-byte == "0" checks keep
+# the write idempotent and safe if the property-area layout differs.
+_RO_DEBUGGABLE_PATCH_RC = r'''          "F=/dev/__properties__/u:object_r:build_prop:s0",
+          "O=$(grep -a -b -o ro.debuggable $F | head -1 | cut -d: -f1)",
+          "case $O in ''|*[!0-9]*) O=0;; esac",
+          "if [ $O -gt 100 ] && [ \"$(dd if=$F bs=1 skip=$((O-92)) count=1 2>/dev/null)\" = 0 ]; then printf 1 | dd of=$F bs=1 seek=$((O-92)) conv=notrunc 2>/dev/null; fi",
+'''
 
 CACHE = PROJ / ".cache"
 BUILD_DIR = PROJ / "build"
@@ -266,7 +279,7 @@ def stage_apk_variant() -> tuple[Path, int]:
     return variant, dex_size
 
 
-def stage_fw73_variant(with_apk: bool = False) -> Path:
+def stage_fw73_variant(with_apk: bool = False, adb_root: bool = False) -> Path:
     """Stage build/www_fw73 from 7_3_0_WIP for Portal firmware 7.3.0.
 
     The stock www/ chain targets 5.1.0 (and likely 6.x); running it on a
@@ -281,7 +294,11 @@ def stage_fw73_variant(with_apk: bool = False) -> Path:
     script that downloads /launcher.apk from this ESP32. Without it the
     launcher partition is not written, so the original ADB-only rcLines
     from 7_3_0_WIP is kept and /launcher.apk is never requested. Returns
-    the staged dir."""
+    the staged dir.
+
+    When adb_root is true, also injects the runtime ro.debuggable=1
+    build_prop patch before re-arming adbd (and sets service.adb.root=1
+    in the with_apk path) so the respawned adbd runs as uid 0."""
     # Refuse to stage a payload that is out of sync with the checked-in
     # stage1/2 binaries: a hand-edit to dexGzipB64 (or an s2 binary not
     # rebuilt from myroot_v267_final.c) would be silently reverted the next
@@ -367,6 +384,15 @@ def stage_fw73_variant(with_apk: bool = False) -> Path:
           "echo -n u:r:adbd:s0>/proc/self/attr/current;setprop service.adb.tcp.port 5555",
           "echo -n u:r:usbd:s0>/proc/self/attr/current;setprop ctl.restart adbd; sleep 1"
         ];'''
+        if adb_root:
+            rearm_old = '          "echo -n u:r:adbd:s0>/proc/self/attr/current;setprop service.adb.tcp.port 5555",\n'
+            rearm_new = (
+                _RO_DEBUGGABLE_PATCH_RC +
+                '          "echo -n u:r:adbd:s0>/proc/self/attr/current;setprop service.adb.tcp.port 5555;setprop service.adb.root 1",\n'
+            )
+            if rearm_old not in new_rc:
+                sys.exit("re-arm line not found in FW 7.3.0 --apk rcLines")
+            new_rc = new_rc.replace(rearm_old, rearm_new, 1)
         rtext, n = re.subn(r"var rcLines = \[.*?\];", new_rc, rtext, count=1,
                            flags=re.S)
         if n != 1:
@@ -376,7 +402,14 @@ def stage_fw73_variant(with_apk: bool = False) -> Path:
         # No --apk/--apk-path: the launcher partition stays unwritten, so
         # keep the original 7_3_0_WIP rcLines instead of fetching a launcher
         # APK that would 404 from /launcher.apk.
+        if adb_root:
+            anchor = '          "# Re-arm adbd AFTER the ro.debuggable=1 patch (if any)",\n'
+            if anchor not in rtext:
+                sys.exit("re-arm block not found in 7_3_0_WIP/root_adb.js")
+            rtext = rtext.replace(anchor, _RO_DEBUGGABLE_PATCH_RC + anchor, 1)
         print("fw73: no --apk/--apk-path; keeping ADB-only rc.sh (launcher install skipped)")
+    if adb_root:
+        print("fw73: adb_root enabled: patch ro.debuggable=1 in RAM before adbd re-arm (uid=0 on TCP 5555)")
 
     # Write rc.sh in chunks: runShellCmd truncates at 0x700 chars, and the
     # launcher rc.sh (wait/retry lines) can exceed that in a single printf.
@@ -499,12 +532,17 @@ def main() -> None:
                          "7_3_0_WIP/ instead of the default FW 5.1.0/6.x www/ "
                          "(combine with --apk/--apk-path to flash and install "
                          "the Vulcan launcher)")
+    ap.add_argument("--adb-root", action="store_true",
+                    help="with --fw73, patch ro.debuggable=1 in RAM and start "
+                         "adbd as root (uid 0) on TCP 5555 (RAM-only; default off)")
     ap.add_argument("--port", default=None, help="serial port to flash (e.g. COM3)")
     ap.add_argument("--no-flash", action="store_true", help="build only")
     ap.add_argument("--adbkey", default=None,
                     help="adb public key for the variant DEX payload "
                          "(default: ~/.android/adbkey.pub)")
     args = ap.parse_args()
+    if args.adb_root and not args.fw73:
+        ap.error("--adb-root requires --fw73")
 
     idf = resolve_idf_env()
 
@@ -523,7 +561,7 @@ def main() -> None:
     if args.fw73:
         if args.apk or args.apk_path:
             apk = get_apk(args.apk_path)
-        variant = stage_fw73_variant(with_apk=apk is not None)
+        variant = stage_fw73_variant(with_apk=apk is not None, adb_root=args.adb_root)
         run(web_cmd + ["--www", str(variant)])
     elif args.apk or args.apk_path:
         apk = get_apk(args.apk_path)
@@ -557,6 +595,8 @@ def main() -> None:
         suffix = ""
         if args.fw73:
             suffix += " --fw73"
+        if args.adb_root:
+            suffix += " --adb-root"
         if args.apk or args.apk_path:
             suffix += " --apk"
             if args.apk_path:
