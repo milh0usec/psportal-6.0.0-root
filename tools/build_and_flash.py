@@ -279,7 +279,8 @@ def stage_apk_variant() -> tuple[Path, int]:
     return variant, dex_size
 
 
-def stage_fw73_variant(with_apk: bool = False, adb_root: bool = False) -> Path:
+def stage_fw73_variant(with_apk: bool = False, adb_root: bool = False,
+                       adbkey: str | Path | None = None) -> Path:
     """Stage build/www_fw73 from 7_3_0_WIP for Portal firmware 7.3.0.
 
     The stock www/ chain targets 5.1.0 (and likely 6.x); running it on a
@@ -298,7 +299,11 @@ def stage_fw73_variant(with_apk: bool = False, adb_root: bool = False) -> Path:
 
     When adb_root is true, also injects the runtime ro.debuggable=1
     build_prop patch before re-arming adbd (and sets service.adb.root=1
-    in the with_apk path) so the respawned adbd runs as uid 0."""
+    in the with_apk path) so the respawned adbd runs as uid 0.
+
+    When adbkey is provided, replaces the staged payload's __ADB_PUB_KEY__
+    placeholder with that public key (used by direct consumers such as
+    Q-HEN's qhen_serve, which do not run make_web_content.py)."""
     # Refuse to stage a payload that is out of sync with the checked-in
     # stage1/2 binaries: a hand-edit to dexGzipB64 (or an s2 binary not
     # rebuilt from myroot_v267_final.c) would be silently reverted the next
@@ -349,6 +354,15 @@ def stage_fw73_variant(with_apk: bool = False, adb_root: bool = False) -> Path:
                               payload_text, count=1)
     if n != 1:
         sys.exit("adbPubKey not found in 7_3_0_WIP/root_adb_payload.js")
+    if adbkey is not None:
+        key_path = Path(adbkey).expanduser()
+        if not key_path.is_file():
+            sys.exit(f"ADB public key not found at {key_path}")
+        key_parts = key_path.read_text(encoding="utf-8").strip().split()
+        key_str = f"{key_parts[0]} adb@host" if key_parts else ""
+        if "__ADB_PUB_KEY__" not in payload_text:
+            sys.exit("__ADB_PUB_KEY__ placeholder not found in staged payload")
+        payload_text = payload_text.replace("__ADB_PUB_KEY__", key_str, 1)
     payload_path.write_text(payload_text, encoding="utf-8")
 
     if with_apk:
@@ -561,7 +575,8 @@ def main() -> None:
     if args.fw73:
         if args.apk or args.apk_path:
             apk = get_apk(args.apk_path)
-        variant = stage_fw73_variant(with_apk=apk is not None, adb_root=args.adb_root)
+        variant = stage_fw73_variant(with_apk=apk is not None, adb_root=args.adb_root,
+                                     adbkey=args.adbkey)
         run(web_cmd + ["--www", str(variant)])
     elif args.apk or args.apk_path:
         apk = get_apk(args.apk_path)
