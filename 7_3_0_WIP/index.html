@@ -29,10 +29,22 @@
     gap: 38px;
     padding: 24px;
   }
+  .meta {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
   .ip {
     font: 600 18px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
     color: #8b97ab;
     letter-spacing: .04em;
+  }
+  .fw {
+    font: 600 15px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #6f7c90;
+    letter-spacing: .04em;
+    min-height: 16px;
   }
   button {
     appearance: none;
@@ -63,7 +75,10 @@
 </head>
 <body>
 <main>
-  <div class="ip">{{CLIENT}}</div>
+  <div class="meta">
+    <div class="ip">{{CLIENT}}</div>
+    <div class="fw" id="fw"></div>
+  </div>
   <button id="jb" type="button">Jailbreak</button>
 </main>
 <script>

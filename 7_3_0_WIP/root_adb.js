@@ -1986,6 +1986,19 @@
         if (chk.err || chk.exit !== 0) {
           return { err: "SHELL_CHANNEL", details: chk.err || ("exit=" + chk.exit) };
         }
+
+        /* Read ro.build.display.id one character per shell exit status. */
+        var fw = "";
+        for (var fi = 1; fi <= 64; fi++) {
+          var fr = runShellCmd(
+            "c=$(getprop ro.build.display.id | cut -c" + fi +
+            "); [ -n \"$c\" ] && exit $(printf '%d' \"'$c\") || exit 0",
+            tag + "FW" + fi);
+          if (!fr || fr.err || fr.exit === 0) break;
+          fw += String.fromCharCode(fr.exit);
+        }
+        if (fw) sync("fw", fw);
+
         if (!rootB64 || !rootKey) return { err: "ROOT_ASSETS_MISSING" };
 
         var key = rootKey.replace(/[\r\n]+/g, "");
@@ -2150,7 +2163,7 @@
              " ucfg=" + usbCfg.exit +
              " pid=" + pidChk.exit +
              " svc=" + svcChk.exit + " cfg=" + cfgChk.exit);
-        return { err: null, shellOk: true, via: "root_adb",
+        return { err: null, shellOk: true, via: "root_adb", fw: fw,
                  libBase: cand.libBase, dAbs: dAbs, helperId: helperId,
                  libcBase: libcBase, systemAddr: systemAddr,
                  elapsed: 0, restored: true, pPabs: pPabs,
@@ -2285,6 +2298,12 @@
       sync("verdict", "ARB_READ_OK libbase=0x" + res.libBase.toString(16) +
            " D=0x" + res.dAbs.toString(16) +
            " helper=" + res.helperId + " corrupt=" + res.corruptId);
+    }
+    if (res && res.fw) {
+      try {
+        var fwEl = document.getElementById("fw");
+        if (fwEl) fwEl.textContent = "FW " + res.fw;
+      } catch (e) {}
     }
     return res;
   }
